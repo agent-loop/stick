@@ -1,0 +1,205 @@
+#include <Wire.h>
+#include <MPU6050.h>
+#include <TinyGPSPlus.h>
+#include <HardwareSerial.h>
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <math.h>
+
+// Required for Firebase
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+
+// === WiFi & Firebase Setup ===
+#define WIFI_SSID "loopster"
+#define WIFI_PASSWORD "Surekha2001"
+#define FIREBASE_HOST "stick-ff202-default-rtdb.asia-southeast1.firebasedatabase.app" 
+#define FIREBASE_AUTH "i7NcmzVbSeDBNOmsDtOmBYM8AlR8AK9famr3ixfx"
+
+// === Pin Definitions ===
+#define TRIG 32
+#define ECHO 33
+#define OBSTACLE_LED 27
+#define BUZZER_PIN 4
+
+// Objects
+MPU6050 mpu;
+TinyGPSPlus gps;
+HardwareSerial gpsSerial(2);
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+// === Original Detection Variables ===
+long duration;
+float distance;
+const float FALL_LOW_G    = 0.3;
+const float FALL_HIGH_G   = 2.8;
+const unsigned long WINDOW_MS   = 300;
+const unsigned long COOLDOWN_MS = 1000;
+
+unsigned long lastLowTime = 0;
+unsigned long lastFallTime = 0;
+bool inLowWindow = false;
+bool fallDetected = false;
+
+unsigned long lastMovementTime = 0;
+const unsigned long INACTIVITY_LIMIT = 10000; 
+bool inactivityTriggered = false;
+
+unsigned long lastBuzzToggle = 0;
+double currentLat = 12.8406; 
+double currentLon = 80.1534;
+String lastFallTimeStr = "N/A";
+bool fallAlertActive = false; // Status for Firebase
+
+unsigned long lastFirebaseSync = 0;
+
+// Function to upload to Firebase
+void uploadToFirebase() {
+  if (Firebase.ready()) {
+    if (gps.location.isValid()) {
+      currentLat = gps.location.lat();
+      currentLon = gps.location.lng();
+    }
+    Firebase.RTDB.setFloat(&fbdo, "/stick/latitude", currentLat);
+    Firebase.RTDB.setFloat(&fbdo, "/stick/longitude", currentLon);
+    Firebase.RTDB.setBool(&fbdo, "/stick/fallDetected", fallAlertActive);
+    Firebase.RTDB.setString(&fbdo, "/stick/lastFallTime", lastFallTimeStr);
+    Serial.println("Firebase Sync Successful");
+  }
+}
+
+void beep(int times, int onTime, int offTime) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(onTime);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(offTime);
+    yield();
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(21, 22);
+
+  mpu.initialize();
+  gpsSerial.begin(9600, SERIAL_8N1, 16, 17);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(OBSTACLE_LED, OUTPUT);
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+  
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(OBSTACLE_LED, LOW);
+
+  // WiFi Station Mode
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi Connected");
+
+  // Firebase Init
+  config.host = FIREBASE_HOST;
+  config.signer.tokens.legacy_token = FIREBASE_AUTH;
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+void loop() {
+  // 1. GPS Parsing
+  while (gpsSerial.available() > 0) {
+    gps.encode(gpsSerial.read());
+  }
+
+  // 2. Ultrasonic Obstacle Detection
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  duration = pulseIn(ECHO, HIGH);
+  distance = duration * 0.034 / 2;
+
+  if (distance > 0 && distance < 10) {
+    digitalWrite(OBSTACLE_LED, HIGH);
+  } else {
+    digitalWrite(OBSTACLE_LED, LOW);
+  }
+
+  // 3. MPU6050 Reading & Fall Logic
+  int16_t ax, ay, az, gx, gy, gz;
+  mpu.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+  float ax_g = ax / 16384.0;
+  float ay_g = ay / 16384.0;
+  float az_g = az / 16384.0;
+  float totalAcc = sqrt(ax_g * ax_g + ay_g * ay_g + az_g * az_g);
+
+  unsigned long now = millis();
+
+  // Movement Detection
+  static float lastAcc = 1.0;
+  if (fabs(totalAcc - lastAcc) > 0.05) {
+    lastMovementTime = now;
+    if (!fallDetected) inactivityTriggered = false;
+  }
+  lastAcc = totalAcc;
+
+  // Fall Detection Logic (Original Window Method)
+  if (now - lastFallTime >= COOLDOWN_MS) {
+    if (!inLowWindow) {
+      if (totalAcc < FALL_LOW_G) {
+        inLowWindow = true;
+        lastLowTime = now;
+      }
+    } else {
+      if (totalAcc > FALL_HIGH_G) {
+        fallDetected = true;
+        inLowWindow = false;
+      } else if (now - lastLowTime > WINDOW_MS) {
+        inLowWindow = false;
+      }
+    }
+  }
+
+  // 4. Action on Fall
+  if (fallDetected) {
+    fallAlertActive = true; 
+    lastFallTime = now;
+    lastMovementTime = now;
+    beep(2, 300, 300);
+
+    // Record Time
+    unsigned long secondsSinceStart = millis() / 1000;
+    char buf[16];
+    sprintf(buf, "%02d:%02d:%02d", (secondsSinceStart/3600)%24, (secondsSinceStart/60)%60, secondsSinceStart%60);
+    lastFallTimeStr = String(buf);
+
+    uploadToFirebase(); // Instant Update
+    fallDetected = false;
+    inactivityTriggered = true;
+    lastBuzzToggle = now;
+  }
+
+  // 5. Post-Fall Inactivity Buzzer
+  if (inactivityTriggered && (now - lastMovementTime > INACTIVITY_LIMIT)) {
+    if (now - lastBuzzToggle >= 10000) {
+      lastBuzzToggle = now;
+      beep(2, 300, 300);
+      uploadToFirebase();
+    }
+  }
+
+  // 6. Periodic Firebase Sync (Every 20 seconds)
+  if (now - lastFirebaseSync > 20000) {
+    lastFirebaseSync = now;
+    uploadToFirebase();
+  }
+
+  delay(50);
+  yield();
+}
